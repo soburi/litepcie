@@ -210,9 +210,12 @@ class LitePCIeEPC(LiteXModule):
         self.endpoint = ResetInserter()(LitePCIeEndpoint(phy,
             endianness    = phy.endianness,
             address_width = 64))
+        # The firmware can take long to service a trapped access: buffer the requests behind it so
+        # that they do not hold the Completions of the outbound reads it issues meanwhile.
         self.mmap = ResetInserter()(LitePCIeWishboneMaster(self.endpoint,
-            base_address  = bar0_base,
-            qword_aligned = phy.qword_aligned))
+            base_address         = bar0_base,
+            qword_aligned        = phy.qword_aligned,
+            request_buffer_depth = 8))
         self.bus = wishbone.Interface()
         mmap_bus = self.mmap.bus
 

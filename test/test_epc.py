@@ -269,6 +269,39 @@ def test_epc_outbound_late_completion(data_width):
     assert reads == [0xffffffff, 0x22222222, 0x11111111]
 
 
+@pytest.mark.parametrize("data_width", [64, 256])
+def test_epc_outbound_during_trap(data_width):
+    # The firmware reads the memory of the host while it services a trapped read of the host:
+    # the Completion of its read must not wait behind the trapped request.
+    dut   = EPCDUT(data_width)
+    bus   = dut.epc.outbound_bus
+    reads = []
+
+    def firmware():
+        while not ((yield dut.epc.access_info.status) >> 31):
+            yield
+        info = (yield dut.epc.access_info.status)
+        yield bus.sel.eq(0xf) # Wishbone read() leaves sel as it is.
+        reads.append((yield from bus.read((0x1000 + 0x10) >> 2)))
+        yield dut.epc.access_response.storage.eq(reads[0])
+        yield from csr_write(dut.epc.access_done, info >> 8 & 0xffff)
+
+    def stimulus():
+        dut.host.malloc(0x00010000, 0x2000)
+        dut.host.write_mem(0x00011010, [swap32(0x11111111)])
+        dut.host.chipset.enable()
+        yield dut.epc.control.storage.eq(7)
+        yield
+        yield dut.epc.outbound_slot.storage.eq(1)
+        yield dut.epc.outbound_base_lo.storage.eq(0x00011000 | 1)
+        yield from csr_write(dut.epc.outbound_base_hi, 0)
+        yield from dut.host.chipset.rd32(9)
+
+    run_simulation(dut, dut.generators(stimulus(), firmware()))
+    assert reads == [0x11111111]
+    assert dut.host.chipset.rd_data == [swap32(0x11111111)]
+
+
 def test_epc_msi():
     dut = EPCDUT()
     sent = []
