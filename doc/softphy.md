@@ -26,7 +26,8 @@ Targets, in order: Artix-7 GTP Gen1 x1 (SQRL Acorn CLE-215+ / LiteX Acorn Basebo
                        sink/source phy_layout(data_width)   id, max_*_size, msi
   ─────────────────────────────────────────────────────────────────────────────────────── SoftPCIEPHY
    core.py       PHYTXDatapath / PHYRXDatapath (sys -> pcie CDC, width conversion)   CSRs, LTSSM tracer
-   tl/           TLP framing (STP/SDP/END/EDB), Type 0 configuration space (PM, MSI, PCIe caps),
+   tl/           TLP framing (STP/SDP/END/EDB), Type 0 configuration space (PM, MSI, PCIe caps; optional
+                 programmable header, INTx Messages, MSI-X capability, user capabilities),
                  CfgRd/CfgWr completions, Unsupported Request completions, MSI MemWr generation,
                  BAR0 filtering, byte order adaptation
    dll/          DLLPs (ACK/NAK, InitFC/UpdateFC), LCRC, sequence numbers, retry buffer, flow control
@@ -406,7 +407,8 @@ remains is required: the PM capability (mandatory for a PCIe function, D0/D3hot 
 PME), EIOS and Electrical Idle detection (Recovery and link down, not low power states). The
 `RXLPM_*` transceiver attributes are unrelated: LPM is the GTP's only receive equalizer.
 
-Known limitations of the Transaction Layer glue: no MSI-X, no BAR/Memory Space Enable decoding
+Known limitations of the Transaction Layer glue: MSI-X as a capability only (Table, PBA and messages are the
+user's), no BAR/Memory Space Enable decoding
 (LitePCIe masks the address), no PME_TO_Ack (a host waiting for it at shutdown times out), and an
 NP-starved request blocks the TLPs behind it (single transmit queue). The DLL timers are fixed
 values not yet checked against the specification tables. Receiver detection is stubbed (always
