@@ -88,7 +88,9 @@ class SoftPHYSoC(SoCMini):
         pcie_phy.add_timing_constraints(self.crg.cd_sys.clk)
         pcie_phy.add_debug(enable_reset=int(ltssm_autostart))
         pcie_phy.add_ltssm_tracer()
-        self.add_pcie(phy=pcie_phy, ndmas=1, address_width=64, with_dma_loopback=True)
+        # Buffered descriptor tables: the table to splitter path of the DMA is the critical one at 50 MHz.
+        self.add_pcie(phy=pcie_phy, ndmas=1, address_width=64, with_dma_loopback=True,
+            dma_table_buffered=True)
 
         # Leds (active low) ------------------------------------------------------------------------
         # 0 TX ready (QPLL0 locked), 1 PERST# asserted, 2 RX idle, 3 link up, 4 L0, 5 heartbeat.
