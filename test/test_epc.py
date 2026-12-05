@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from migen import Signal
+from migen.sim import passive
 from litex.soc.interconnect import stream
 from litepcie.common import msi_layout
 from litex.gen import LiteXModule
@@ -327,3 +328,113 @@ def test_epc_msi():
 
     run_simulation(dut, [stimulus(), host()])
     assert sent == [3]
+
+
+class EPCMSIXDUT(EPCDUT):
+    def __init__(self, data_width=64, msix_vectors=4):
+        from litepcie.phy.soft.core import SoftPCIEConfig
+        self.host = Host(data_width, 0x100, 0x400)
+        phy = self.host.phy
+        phy.endianness = "big"
+        phy.qword_aligned = False
+        phy.bar0_size = 0x100000
+        phy.reset = Signal()
+        phy.msi = stream.Endpoint(msi_layout())
+        phy._link_status = SimpleNamespace(fields=SimpleNamespace(status=Signal()))
+        phy.config = SoftPCIEConfig(0x1af4, 0x1044, 0x00ff00)
+        phy.msix_vectors = msix_vectors
+        self.epc = LitePCIeEPC(phy, outbound_slots=4, outbound_slot_size=0x1000)
+
+
+def test_epc_config():
+    # Programmable configuration space: version 3, header and capability writes reach the PHY.
+    dut    = EPCMSIXDUT()
+    config = dut.host.phy.config
+    caps   = []
+
+    def stimulus():
+        assert (yield dut.epc.version.status) == 3
+        assert (yield config.vendor_id) == 0x1af4
+        yield from csr_write(dut.epc.cfg_id, 0x10441af4)
+        yield from csr_write(dut.epc.cfg_class, 0x00ff0001)
+        yield from csr_write(dut.epc.cfg_intx, 0b01)
+        assert (yield config.device_id) == 0x1044
+        assert (yield config.class_code) == 0x00ff00
+        assert (yield config.revision) == 1
+        assert (yield config.int_pin) == 1
+        # INTx level only while the link is enabled.
+        yield from csr_write(dut.epc.cfg_intx, 0b11)
+        assert (yield config.intx) == 0
+        yield dut.epc.control.storage.eq(1)
+        yield
+        assert (yield config.intx) == 1
+        yield dut.epc.cfg_cap_adr.storage.eq(3)
+        yield from csr_write(dut.epc.cfg_cap_dat, 0x12345678)
+        caps.append(((yield config.cap_we), (yield config.cap_adr)))
+        assert ((yield dut.epc.cfg_status.status) >> 8) & 0xffff == (22 << 8) | 0xa8
+        assert ((yield dut.epc.msix_status.status) >> 16) == 4
+        # Table after the PBA offset.
+        yield from csr_write(dut.epc.msix_table, 0x804)
+        assert (yield config.msix_table) == 0x800
+        assert (yield config.msix_pba) == 0x840
+
+    run_simulation(dut, [stimulus()])
+
+
+def test_epc_msix():
+    # The host programs the Table in BAR0 (the firmware does not see these accesses), the firmware raises
+    # vectors: a masked vector stays pending in the PBA, an unmasked one is written to the host memory.
+    dut    = EPCMSIXDUT()
+    config = dut.host.phy.config
+    reads  = []
+    served = []
+
+    @passive
+    def firmware():
+        while True:
+            if (yield dut.epc.access_info.status) >> 31:
+                info = (yield dut.epc.access_info.status)
+                served.append((yield dut.epc.access_offset.status))
+                yield dut.epc.access_response.storage.eq(0x5a5a5a5a)
+                yield from csr_write(dut.epc.access_done, info >> 8 & 0xffff)
+            yield
+
+    def stimulus():
+        dut.host.malloc(0x00010000, 0x1000)
+        dut.host.chipset.enable()
+        yield from csr_write(dut.epc.msix_table, 0x800)
+        yield dut.epc.control.storage.eq(7)
+        yield config.msix_enable.eq(1)
+        yield config.bme.eq(1)
+        yield
+        # Vector 1: address 0x10040, data 0xcafe0001, unmasked. Vector 2 left masked.
+        table = 0x800 >> 2
+        for i, value in enumerate([0x00010040, 0, 0xcafe0001, 0]):
+            yield from dut.host.chipset.wr32(table + 4*1 + i, [swap32(value)])
+        yield from dut.host.chipset.wr32(table + 4*2 + 2, [swap32(0xcafe0002)])
+        yield from dut.host.chipset.rd32(table + 4*1 + 2)
+        reads.append(swap32(dut.host.chipset.rd_data[0]))
+        yield from dut.host.chipset.rd32(table + 4*2 + 3)
+        reads.append(swap32(dut.host.chipset.rd_data[0]))
+        # Other offsets still go to the firmware.
+        yield from dut.host.chipset.rd32(0x10 >> 2)
+        reads.append(swap32(dut.host.chipset.rd_data[0]))
+        yield from csr_write(dut.epc.msix, 2)
+        yield from csr_write(dut.epc.msix, 1)
+        for _ in range(100):
+            yield
+        # PBA: vector 2 pending.
+        yield from dut.host.chipset.rd32(0x840 >> 2)
+        reads.append(swap32(dut.host.chipset.rd_data[0]))
+        assert (yield dut.epc.msix_status.status) & 1 == 1
+        # Unmasking vector 2 sends it.
+        yield from dut.host.chipset.wr32(table + 4*2 + 0, [swap32(0x00010044)])
+        yield from dut.host.chipset.wr32(table + 4*2 + 3, [swap32(0)])
+        for _ in range(100):
+            yield
+        assert (yield dut.epc.msix_status.status) & 1 == 0
+
+    run_simulation(dut, dut.generators(stimulus(), firmware()))
+    assert reads == [0xcafe0001, 1, 0x5a5a5a5a, 0b100]
+    assert served == [0x10]
+    assert dut.host.read_mem(0x00010040, 8) == [swap32(0xcafe0001), swap32(0xcafe0002)]
