@@ -4,6 +4,8 @@
 # Copyright (c) 2015-2026 Florent Kermarrec <florent@enjoy-digital.fr>
 # SPDX-License-Identifier: BSD-2-Clause
 
+from types import SimpleNamespace
+
 from migen import *
 
 from litex.gen import *
@@ -35,16 +37,26 @@ def map_wishbone_dat(address, data, wishbone_dat, qword_aligned=False):
 # LitePCIeWishboneMaster ---------------------------------------------------------------------------
 
 class LitePCIeWishboneMaster(LiteXModule):
+    """Wishbone master for the requests of the host.
+
+    ``request_buffer_depth`` buffers that many beats of requests: a request waiting for a slow
+    Wishbone slave then does not hold the Completions behind it in the received TLP stream.
+    """
     def __init__(self, endpoint,
-        address_decoder = lambda a: 1,
-        base_address    = 0x00000000,
-        qword_aligned   = False):
+        address_decoder      = lambda a: 1,
+        base_address         = 0x00000000,
+        qword_aligned        = False,
+        request_buffer_depth = 0):
         self.bus = self.wishbone = wishbone.Interface()
 
         # # #
 
         # Get Slave port from Crossbar.
         port = endpoint.crossbar.get_slave_port(address_decoder)
+        if request_buffer_depth:
+            self.request_buffer = stream.SyncFIFO(port.sink.description, request_buffer_depth)
+            self.comb += port.sink.connect(self.request_buffer.sink)
+            port = SimpleNamespace(sink=self.request_buffer.source, source=port.source)
 
         # Request State.
         request_adr       = Signal(32)
