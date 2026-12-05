@@ -110,7 +110,7 @@ Clock domains:
 | M8 | Robustness, lane reversal, LiteX-Boards | Not started |
 | M10 | 8.0 GT/s: 128b/130b lane blocks | `gen3.py`: scrambler checked against the table of the specification, gearboxes, Block alignment, framing Tokens (on a DW only). Near-end loopback on the GTX at 8 GT/s (`bench/soft/ypcb_gen3.py`), see the hardware results |
 | M11 | 8.0 GT/s link: LTSSM, equalization, `SoftPCIEPHY(speed="gen3")` | Verilator simulation x2/x4/x8 (`sim_wide.py --phy --gen3`, `sim_soc.py --gen3` up to the 512-bit LitePCIe path), fallback to 2.5 GT/s. x1/x4/x8 with a host on the GTY, no 8 GT/s link with a host on the GTX yet, see the hardware results and "8.0 GT/s" |
-| M9 | Other transceivers, soft root port | UltraScale+ GTY (`serdes/gty_ultrascale.py`, Kintex UltraScale+ KU3P/KU5P): Gen1 and Gen2 x1, Gen3 x1/x4/x8 on hardware, see the hardware results. Gen1/Gen2 multi-lane not yet on the GTY. Lattice ECP5 DCU (`serdes/ecp5.py`, LFE5UM-45F): Gen1 x1 on hardware, see the hardware results. Gowin GW5AST-138 GTR12 (`serdes/gtr12_gw5a.py`, Tang Mega 138K Pro): Gen1 x1 builds and meets timing, not run on hardware yet. Soft root port not started |
+| M9 | Other transceivers, soft root port | UltraScale+ GTY (`serdes/gty_ultrascale.py`, Kintex UltraScale+ KU3P/KU5P): Gen1 and Gen2 x1, Gen3 x1/x4/x8 on hardware, see the hardware results. Gen1/Gen2 multi-lane not yet on the GTY. Lattice ECP5 DCU (`serdes/ecp5.py`, LFE5UM-45F): Gen1 x1 on hardware, see the hardware results. Gowin GW5AST-138 GTR12 (`serdes/gtr12_gw5a.py`, Tang Mega 138K Pro): Gen1 x1 on hardware (LitePCIeEPC), see the hardware results. Soft root port not started |
 
 ## Verification
 
@@ -343,7 +343,16 @@ Sipeed Tang Mega 138K Pro (`GW5AST-LV138FPG676AES`), Q0 lane 0 of the GTR12 (the
 | BSRAM | 124 (37%) |
 | Fmax: `pcie_link` / `pcie_pipe` / `pcie_rx0` / `sys` | 75.6 / 75.0 / 98.7 / 50.1 MHz (targets 75 / 62.5 / 62.5 / 50) |
 
-Not run on hardware yet.
+`bench/soft/tang_mega.py` (UARTBone, one DMA channel with its loopback, buffered descriptor tables): timing met, Fmax
+78.2 / 83.2 / 116.6 / 57.9 MHz for the same clocks. Without the buffered descriptor tables the DMA's table to splitter
+path stays at 47.1 MHz.
+
+On hardware (`--with-pcie-epc --pcie-soft`, bitstream loaded in SRAM, AMD host with an IOMMU, Linux 7.0): the link
+trains to L0 and DL_Active at 2.5 GT/s x1, no DLL errors or replays; the host enumerates the function, assigns BAR0 and
+programs a 512-byte Max Payload Size. A Zephyr `vhost_pci_epf` firmware (VIRTIO RNG behind BAR0, served by the AE350)
+passes a host test with a virtio-pci driver adapted to the fixed configuration space (VIRTIO structures at fixed BAR0
+offsets, one MSI): driver bind, 64 KiB read from `/dev/hwrng` with about 2000 MSIs, driver reload. The DMA bench is not
+run on hardware yet.
 
 ### Prior work
 
