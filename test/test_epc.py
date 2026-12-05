@@ -12,6 +12,7 @@ from litex.gen import LiteXModule
 from litex.gen.sim import run_simulation
 from litepcie.frontend.epc import LitePCIeEPC
 from test.model.host import Host
+from test.model.tlp import RD32
 
 
 @pytest.mark.parametrize("data_width", [64, 256])
@@ -228,6 +229,44 @@ def test_epc_outbound(data_width, base):
     low = base & 0xffffffff
     assert dut.host.read_mem(low + 0x1010, 8) == [swap32(0x11223344), swap32(0x55aa7788)]
     assert dut.host.read_mem(low, 4) == [0]
+
+
+@pytest.mark.parametrize("data_width", [64, 256])
+def test_epc_outbound_late_completion(data_width):
+    # The host completes the first read only after it timed out: its completion must not be taken
+    # as the data of the next reads.
+    dut   = EPCDUT(data_width)
+    bus   = dut.epc.outbound_bus
+    reads = []
+    held  = []
+
+    def callback(msg):
+        if isinstance(msg, RD32) and not held:
+            held.append(msg)
+        else:
+            dut.host.callback(msg)
+    dut.host.chipset.set_host_callback(callback)
+
+    def stimulus():
+        dut.host.malloc(0x00010000, 0x2000)
+        dut.host.write_mem(0x00011010, [swap32(0x11111111), swap32(0x22222222)])
+        dut.host.chipset.enable()
+        yield dut.epc.control.storage.eq(1)
+        yield
+        yield dut.epc.outbound_slot.storage.eq(1)
+        yield dut.epc.outbound_base_lo.storage.eq(0x00011000 | 1)
+        yield from csr_write(dut.epc.outbound_base_hi, 0)
+        yield bus.sel.eq(0xf) # Wishbone read() leaves sel as it is.
+        reads.append((yield from bus.read((0x1000 + 0x10) >> 2)))
+        # Late completion of the first read.
+        dut.host.rd_queue.append(held[0])
+        for _ in range(100):
+            yield
+        reads.append((yield from bus.read((0x1000 + 0x14) >> 2)))
+        reads.append((yield from bus.read((0x1000 + 0x10) >> 2)))
+
+    run_simulation(dut, dut.generators(stimulus()))
+    assert reads == [0xffffffff, 0x22222222, 0x11111111]
 
 
 def test_epc_msi():

@@ -22,6 +22,8 @@ class LitePCIeEPCOutbound(LiteXModule):
     slot is issued as a Memory Read or Write Request of one Dword at the address of the slot
     plus the offset of the access in the slot; the byte selects of a write are its Byte Enables.
     An access to a slot that is not mapped, or one the host does not complete, reads all ones.
+    Each access has its own identifier: a completion that arrives after its read timed out is
+    dropped instead of being taken as the data of a later read.
     """
     def __init__(self, endpoint, slots=32, slot_size=0x10000, qword_aligned=False):
         assert slot_size >= 0x1000
@@ -51,6 +53,7 @@ class LitePCIeEPCOutbound(LiteXModule):
         # Registered before the Request: keeps the translation out of the path to the packetizer.
         address = Signal(64)
         mapped  = Signal()
+        self.id = access_id = Signal(8)
 
         # Timeout.
         self.timeout = timeout = WaitTimer(2**16)
@@ -64,6 +67,7 @@ class LitePCIeEPCOutbound(LiteXModule):
             port.source.adr.eq(address),
             port.source.req_id.eq(endpoint.phy.id),
             port.source.tag.eq(0),
+            port.source.user_id.eq(access_id),
             port.source.len.eq(1),
             port.source.dat.eq(self.bus.dat_w),
             port.source.first_be.eq(Mux(self.bus.we, self.bus.sel, 0xf)),
@@ -75,6 +79,7 @@ class LitePCIeEPCOutbound(LiteXModule):
                 NextValue(address, Cat(Constant(0, 12), rd_port.dat_r[12:]) +
                     Cat(Constant(0, 2), self.bus.adr[:offset_bits])),
                 NextValue(mapped, rd_port.dat_r[0] & (self.bus.sel != 0)),
+                NextValue(access_id, access_id + 1),
                 NextState("ISSUE")
             )
         )
@@ -106,12 +111,17 @@ class LitePCIeEPCOutbound(LiteXModule):
                 NextState("RECEIVE-READ-COMPLETION")
             )
         )
+        # Completions are always accepted: one that is not for the pending read is dropped.
+        completion = Signal()
         read_error = Signal()
-        self.comb += read_error.eq(timeout.done | (port.sink.valid & port.sink.first & port.sink.err))
+        self.comb += [
+            port.sink.ready.eq(1),
+            completion.eq(port.sink.valid & port.sink.first & (port.sink.user_id == access_id)),
+            read_error.eq(timeout.done | (completion & port.sink.err)),
+        ]
         fsm.act("RECEIVE-READ-COMPLETION",
             timeout.wait.eq(1),
-            port.sink.ready.eq(1),
-            If((port.sink.valid & port.sink.first) | timeout.done,
+            If(completion | timeout.done,
                 If(read_error,
                     self.bus.dat_r.eq(0xffffffff),
                 ).Else(
