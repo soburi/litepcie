@@ -6,6 +6,8 @@
 
 import unittest
 
+from migen.sim import passive
+
 from migen import *
 
 from litepcie.phy.soft.tl.adapter      import TXAdapter, RXAdapter
@@ -167,6 +169,113 @@ class TestSoftTL(unittest.TestCase):
                 lanes_eq.append((yield from read(0x10c + 4*i)))
             self.assertEqual(lanes_eq, [0x7f7f7f7f]*4 + [0])
         run_simulation(dut, generator())
+
+    def test_config_space_programmable(self):
+        # Identification and Interrupt Pin from inputs, MSI-X capability, user capabilities after it.
+        dut = PCIeConfigSpace(bar0_mask=0xfff00000, programmable=True, msix_vectors=4, cap_dwords=22)
+        def read(adr):
+            yield dut.adr.eq(adr//4)
+            yield
+            yield
+            yield
+            return (yield dut.dat_r)
+        def write(adr, value, be=0xf):
+            yield dut.adr.eq(adr//4)
+            yield dut.dat_w.eq(value)
+            yield dut.be.eq(be)
+            yield dut.we.eq(1)
+            yield
+            yield dut.we.eq(0)
+            yield
+        caps_ram = [0x00140009 | (0xb8 << 8), 0, 0, 0, 0x00100009, 0, 0, 0]
+        @passive
+        def ram():
+            while True:
+                adr = (yield dut.cap_adr)
+                yield dut.cap_dat.eq(caps_ram[adr] if adr < len(caps_ram) else 0)
+                yield
+        def generator():
+            yield dut.vendor_id.eq(0x1af4)
+            yield dut.device_id.eq(0x1044)
+            yield dut.revision.eq(0x01)
+            yield dut.class_code.eq(0x00ff00)
+            yield dut.int_pin.eq(1)
+            yield dut.cap_next.eq(0xa8)
+            yield dut.msix_table.eq(0x800)
+            yield dut.msix_pba.eq(0x840)
+            yield
+            self.assertEqual((yield from read(0x00)), 0x10441af4)
+            self.assertEqual((yield from read(0x08)), 0x00ff0001)
+            self.assertEqual((yield from read(0x3c)) >> 8 & 0xff, 1)
+            # Capability list: PM, MSI, PCIe, MSI-X, then the user ones.
+            ptr  = (yield from read(0x34)) & 0xff
+            caps = []
+            while ptr:
+                dw = yield from read(ptr)
+                caps.append((ptr, dw & 0xff))
+                ptr = (dw >> 8) & 0xff
+            self.assertEqual(caps, [(0x40, 0x01), (0x48, 0x05), (0x60, 0x10), (0x9c, 0x11), (0xa8, 0x09), (0xb8, 0x09)])
+            # MSI-X: Table Size 4, Table/PBA, Enable and Function Mask.
+            self.assertEqual((yield from read(0x9c)) >> 16, 3)
+            self.assertEqual((yield from read(0xa0)), 0x800)
+            self.assertEqual((yield from read(0xa4)), 0x840)
+            yield from write(0x9c, 0xc0000000)
+            self.assertEqual(((yield dut.msix_enable), (yield dut.msix_mask)), (1, 1))
+            self.assertEqual((yield from read(0x9c)) >> 16, 0xc003)
+            # Interrupt Status and Interrupt Disable.
+            yield dut.intx.eq(1)
+            yield
+            self.assertEqual((yield from read(0x04)) >> 19 & 1, 1)
+            yield from write(0x04, 0x00000400, be=0x2)
+            self.assertEqual((yield dut.intx_disable), 1)
+        run_simulation(dut, [generator(), ram()])
+
+    def test_intx_messages(self):
+        # Assert_INTA/Deassert_INTA Messages on the level changes, Deassert when the host disables INTx.
+        dut = SoftTransactionLayer(bar0_mask=0xfff00000, programmable=True)
+        tlps = []
+        @passive
+        def collect():
+            yield dut.source.ready.eq(1)
+            tlp = []
+            while True:
+                if (yield dut.source.valid):
+                    tlp = [(yield dut.source.data)] if (yield dut.source.first) else tlp + [(yield dut.source.data)]
+                    if (yield dut.source.last):
+                        tlps.append(tlp)
+                yield
+        def cfg_write(reg, value):
+            yield dut.sink.valid.eq(1)
+            for i, dw in enumerate([0x01000044, 0x0f000000, reg << 26, value]):
+                yield dut.sink.data.eq(dw)
+                yield dut.sink.last.eq(i == 3)
+                yield
+                while not (yield dut.sink.ready):
+                    yield
+            yield dut.sink.valid.eq(0)
+            yield dut.sink.last.eq(0)
+        def generator():
+            # No Interrupt Pin: nothing sent.
+            yield dut.cfg.intx.eq(1)
+            for i in range(16):
+                yield
+            self.assertEqual(tlps, [])
+            yield dut.cfg.int_pin.eq(1)
+            for i in range(16):
+                yield
+            yield dut.cfg.intx.eq(0)
+            for i in range(16):
+                yield
+            yield dut.cfg.intx.eq(1)
+            for i in range(16):
+                yield
+            yield from cfg_write(0x04 >> 2, 0x00000400) # Interrupt Disable.
+            for i in range(16):
+                yield
+        run_simulation(dut, [generator(), collect()])
+        msgs = [t for t in tlps if len(t) == 4 and (t[0] & 0xff) == 0x34]
+        self.assertEqual([t[1] >> 24 for t in msgs], [0x20, 0x24, 0x20, 0x24])
+        self.assertTrue(all(t[0] == 0x34 and t[2] == 0 and t[3] == 0 for t in msgs))
 
     def test_msi_not_starved(self):
         # LitePCIe transmits back to back under DMA: an MSI waits for one TLP at most, and it can't be

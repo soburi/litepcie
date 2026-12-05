@@ -22,9 +22,50 @@ from litepcie.phy.common import PHYTXDatapath, PHYRXDatapath, LTSSMTracer
 from litepcie.phy.soft.pipe       import PCIePhysicalLayer
 from litepcie.phy.soft.dll.core   import DataLinkLayer
 from litepcie.phy.soft.tl.core    import SoftTransactionLayer
+from litepcie.phy.soft.tl.config_space import USER_CAP, USER_CAP_DWORDS
 from litepcie.phy.soft.tl.wide   import WideTransactionLayer, WideTXAdapter, WideRXAdapter
 from litepcie.phy.soft.lanes     import PCIeMultiLanePhysicalLayer
 from litepcie.phy.soft.tl.adapter import TXAdapter, RXAdapter
+
+# Configuration Space Programming ------------------------------------------------------------------
+
+class SoftPCIEConfig:
+    """Programmable configuration space (programmable_config=True), in the "sys" clock domain of the PHY.
+
+    Identification, Interrupt Pin, user capabilities and MSI-X Table/PBA locations: written while the link
+    is held down (``reset``), taken by the configuration space when the link comes up. ``cap_*``: write
+    port of the user capability area (DW ``cap_adr`` at ``USER_CAP + 4*cap_adr``, ``cap_dwords`` DWs),
+    ``cap_next``: offset of the first user capability (0: none). ``intx``: INTx level (sent when the
+    Interrupt Pin is set and the host has not disabled INTx). Outputs: ``intx_disable``, ``msi_enable``,
+    ``msix_enable``, ``msix_mask`` (Function Mask), ``bme``.
+    """
+    cap_base   = USER_CAP
+    cap_dwords = USER_CAP_DWORDS
+
+    def __init__(self, vendor_id, device_id, class_code):
+        self.vendor_id        = Signal(16, reset=vendor_id)
+        self.device_id        = Signal(16, reset=device_id)
+        self.revision         = Signal(8)
+        self.class_code       = Signal(24, reset=class_code)
+        self.subsys_vendor_id = Signal(16, reset=vendor_id)
+        self.subsys_id        = Signal(16, reset=device_id)
+        self.int_pin          = Signal()
+        self.cap_next         = Signal(8)
+        self.msix_table       = Signal(32)
+        self.msix_pba         = Signal(32)
+        self.cap_we           = Signal()
+        self.cap_adr          = Signal(max=USER_CAP_DWORDS)
+        self.cap_dat          = Signal(32)
+        self.intx             = Signal()
+        self.intx_disable     = Signal() # o
+        self.msi_enable       = Signal() # o
+        self.msix_enable      = Signal() # o
+        self.msix_mask        = Signal() # o
+        self.bme              = Signal() # o
+
+    def static_fields(self):
+        return ["vendor_id", "device_id", "revision", "class_code", "subsys_vendor_id", "subsys_id",
+            "int_pin", "cap_next", "msix_table", "msix_pba"]
 
 # SoftPCIEPHY --------------------------------------------------------------------------------------
 
@@ -37,6 +78,9 @@ class SoftPCIEPHY(LiteXModule, AutoCSR):
         vendor_id   = 0x10ee,
         device_id   = None,
         msi_vectors = 1,
+        msix_vectors        = 0,
+        programmable_config = False,
+        class_code          = 0x058000,
         serdes      = None,
         link_freq   = 125e6,
         **phy_kwargs):
@@ -60,7 +104,7 @@ class SoftPCIEPHY(LiteXModule, AutoCSR):
             CSRField("ltssm", size=6, description="LTSSM state (UltraScale encoding, L0 = 0x10)."),
         ])
         self._msi_enable        = CSRStatus(description="MSI Enable Status. ``1``: MSI is enabled.")
-        self._msix_enable       = CSRStatus(description="MSI-X Enable Status (not implemented, always 0).")
+        self._msix_enable       = CSRStatus(description="MSI-X Enable Status. ``1``: MSI-X is enabled (0 without MSI-X).")
         self._bus_master_enable = CSRStatus(description="Bus Mastering Status. ``1``: Bus Mastering enabled.")
         self._max_request_size  = CSRStatus(16, description="Negotiated Max Request Size (in bytes).")
         self._max_payload_size  = CSRStatus(16, description="Negotiated Max Payload Size (in bytes).")
@@ -68,6 +112,7 @@ class SoftPCIEPHY(LiteXModule, AutoCSR):
         self.id               = Signal(16, reset_less=True)
         self.bar0_size        = bar0_size
         self.bar0_mask        = get_bar_mask(bar0_size)
+        self.msix_vectors     = msix_vectors
         self.max_request_size = Signal(16, reset=512)
         self.max_payload_size = Signal(16, reset=128)
 
@@ -148,6 +193,10 @@ class SoftPCIEPHY(LiteXModule, AutoCSR):
             device_id   = device_id,
             msi_vectors = msi_vectors,
             gen2_capable = gen2_capable,
+            class_code   = class_code,
+            programmable = programmable_config,
+            msix_vectors = msix_vectors,
+            cap_dwords   = USER_CAP_DWORDS if programmable_config else 0,
             **({"gen3_capable": True} if gen3_capable else {}),
         ))
         link_speed = Signal(4)
@@ -199,6 +248,34 @@ class SoftPCIEPHY(LiteXModule, AutoCSR):
             msi_cdc.source.connect(tl.msi),
         ]
 
+        # Programmable Configuration Space ---------------------------------------------------------
+        self.config = None
+        if programmable_config:
+            self.config = config = SoftPCIEConfig(vendor_id, device_id or 0, class_code)
+            for name in config.static_fields():
+                # Static while the link is up: resynchronized for the "pcie" domain.
+                self.specials += MultiReg(getattr(config, name), getattr(tl.cfg, name), "pcie",
+                    reset=getattr(config, name).reset.value)
+            caps    = Memory(32, USER_CAP_DWORDS)
+            wr_port = caps.get_port(write_capable=True, clock_domain=cd)
+            rd_port = caps.get_port(async_read=True) # Read while static (link up).
+            self.specials += caps, wr_port, rd_port
+            self.comb += [
+                wr_port.we.eq(config.cap_we),
+                wr_port.adr.eq(config.cap_adr),
+                wr_port.dat_w.eq(config.cap_dat),
+                rd_port.adr.eq(tl.cfg.cap_adr),
+                tl.cfg.cap_dat.eq(rd_port.dat_r),
+            ]
+            self.specials += [
+                MultiReg(config.intx,           tl.cfg.intx,         "pcie"),
+                MultiReg(tl.cfg.intx_disable,   config.intx_disable, cd),
+                MultiReg(tl.cfg.msi_enable,     config.msi_enable,   cd),
+                MultiReg(tl.cfg.msix_enable,    config.msix_enable,  cd),
+                MultiReg(tl.cfg.msix_mask,      config.msix_mask,    cd),
+                MultiReg(tl.cfg.bme,            config.bme,          cd),
+            ]
+
         # Status -----------------------------------------------------------------------------------
         def convert_size(command, size, max_size=512):
             cases = {}
@@ -223,6 +300,7 @@ class SoftPCIEPHY(LiteXModule, AutoCSR):
             MultiReg(phy.ltssm.rate,   self._link_status.fields.rate,   "sys"),
             MultiReg(tl.cfg.msi_enable, self._msi_enable.status,        "sys"),
             MultiReg(tl.cfg.bme,        self._bus_master_enable.status, "sys"),
+            MultiReg(tl.cfg.msix_enable, self._msix_enable.status,      "sys"),
             MultiReg(max_request_size,  self._max_request_size.status,  "sys"),
             MultiReg(max_payload_size,  self._max_payload_size.status,  "sys"),
         ]

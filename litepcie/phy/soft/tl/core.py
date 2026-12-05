@@ -9,8 +9,9 @@
 Received TLPs (DW stream, byte 0 on bits 7:0): 32-bit Memory Requests and Completions go to LitePCIe,
 Type 0 Configuration Requests to function 0 are answered from the configuration space (Bus/Device
 Numbers captured on CfgWr0, 2.2.6.2), other non-posted requests get an Unsupported Request Completion
-(2.3.1), Messages and other posted requests are dropped. Transmitted TLPs: completions, LitePCIe TLPs
-and MSI Memory Writes, arbitrated per TLP.
+(2.3.1), Messages and other posted requests are dropped. Transmitted TLPs: completions, LitePCIe TLPs,
+MSI Memory Writes and INTx Messages (Assert_INTA/Deassert_INTA on the changes of the INTx level of the
+configuration space, gated by the Interrupt Disable bit, 2.2.8.1), arbitrated per TLP.
 
 Limitations: no BAR/Memory Space Enable decoding (LitePCIe masks the address), no PME_TO_Ack.
 """
@@ -56,7 +57,8 @@ class TLPArbiter(LiteXModule):
 # Transaction Layer --------------------------------------------------------------------------------
 
 class SoftTransactionLayer(LiteXModule):
-    def __init__(self, bar0_mask, nlanes=1, vendor_id=0x10ee, device_id=0x7021, msi_vectors=1, gen2_capable=False, gen3_capable=False):
+    def __init__(self, bar0_mask, nlanes=1, vendor_id=0x10ee, device_id=0x7021, msi_vectors=1, gen2_capable=False, gen3_capable=False,
+        **cfg_kwargs):
         self.sink       = sink       = stream.Endpoint([("data", 32)]) # i: from the Data Link Layer.
         self.source     = source     = stream.Endpoint([("data", 32)]) # o: to the Data Link Layer.
         self.ep_source  = ep_source  = stream.Endpoint([("data", 32)]) # o: to LitePCIe.
@@ -74,6 +76,7 @@ class SoftTransactionLayer(LiteXModule):
             msi_vectors  = msi_vectors,
             gen2_capable = gen2_capable,
             gen3_capable = gen3_capable,
+            **cfg_kwargs
         )
         self.link_width = Signal(6, reset=nlanes) # i: negotiated width (Link Status).
         self.comb += cfg.link_width.eq(self.link_width)
@@ -272,8 +275,31 @@ class SoftTransactionLayer(LiteXModule):
             )
         )
 
+        # INTx -------------------------------------------------------------------------------------
+        # Message (4 DW header, no data, routed Local), Message Code 0x20/0x24: Assert/Deassert INTA.
+        intx_tlp   = stream.Endpoint([("data", 32)])
+        intx_level = Signal()
+        intx_sent  = Signal()
+        intx_index = Signal(2)
+        self.comb += intx_level.eq(cfg.intx & cfg.int_pin & ~cfg.intx_disable)
+        self.comb += [
+            intx_tlp.valid.eq((intx_level != intx_sent) | (intx_index != 0)), # Held until the last DW.
+            intx_tlp.first.eq(intx_index == 0),
+            intx_tlp.last.eq(intx_index == 3),
+            Case(intx_index, {
+                0: intx_tlp.data.eq(dw_bytes(Constant(0x34, 8), Constant(0, 8), Constant(0, 8), Constant(0, 8))),
+                1: intx_tlp.data.eq(dw_bytes(self.id[8:16], self.id[0:8], Constant(0, 8),
+                    Mux(intx_sent, Constant(0x24, 8), Constant(0x20, 8)))),
+                "default": intx_tlp.data.eq(0),
+            }),
+        ]
+        self.sync += If(intx_tlp.valid & intx_tlp.ready,
+            intx_index.eq(intx_index + 1),
+            If(intx_tlp.last, intx_sent.eq(~intx_sent))
+        )
+
         # Transmitted TLPs -------------------------------------------------------------------------
         # MSI goes before LitePCIe: DMA keeps the stream busy and keeps running without the driver,
         # an interrupt left to the gaps would be starved. It's a short TLP at a bounded rate, LitePCIe
         # isn't starved in return.
-        self.arbiter = TLPArbiter([cpl, msi_tlp, ep_sink], source)
+        self.arbiter = TLPArbiter([cpl, msi_tlp, intx_tlp, ep_sink], source)

@@ -20,7 +20,7 @@ Readers who only need a working link on a supported FPGA should start with a har
 | Core width | x1 below 8.0 GT/s: 64 to 512 bits; else 32 bits per lane, 64 at 8.0 GT/s |
 | Reference clock | 100 MHz, from the slot |
 | IDs | Vendor `0x10ee`, device `0x7020` plus the lane count, by default |
-| Interrupts | MSI, 1 vector by default; no MSI-X |
+| Interrupts | MSI, 1 vector by default; INTx and an MSI-X capability with the programmable configuration space |
 | Role | Endpoint; the downstream role exists in simulation only |
 
 The table below gives the state of each part. The hardware runs used the YPCB-00338-1P1 (Kintex-7
@@ -79,6 +79,19 @@ the other TLPs to the core unchanged.
 
 The configuration space advertises the power management, MSI and PCI Express capabilities, and the
 Secondary PCI Express capability at 8.0 GT/s. The rest of the endpoint behaviour is the core's.
+
+With `programmable_config=True`, the user of the PHY (for example a firmware) sets the configuration
+space through `phy.config`, in the core clock domain, while the link is held down (`phy.reset`):
+
+- the identification registers: vendor, device, revision, class code and subsystem IDs;
+- the Interrupt Pin (INTA# or none) and the INTx level, sent as Assert_INTA and Deassert_INTA
+  Messages unless the host set Interrupt Disable;
+- capabilities of its own, 22 DWs from offset 0xa8, linked after the fixed ones;
+- with `msix_vectors` above 0, the location of the MSI-X Table and PBA in a BAR. The capability
+  is the PHY's, the Table, the PBA and the messages are the user's.
+
+`phy.config` also reports the state the host set: Interrupt Disable, MSI and MSI-X Enable, the
+MSI-X Function Mask and Bus Master Enable.
 
 ### Clock domains {#soft-clocks}
 
@@ -334,7 +347,7 @@ The points below are the known gaps; `doc/softphy.md` tracks them with the statu
   design.
 - No lane reversal, and no retimer SKP Ordered Sets of other lengths.
 - No link power management: no ASPM, L0s, L1 or L2, and no PME_TO_Ack at shutdown.
-- No MSI-X; the MSI-X enable register always reads 0.
+- MSI-X only as a capability: the Table, the PBA and the messages are the user's (`msix_vectors`).
 - Receiver detection is stubbed on the Xilinx adapters: a partner is always present. The ECP5 adapter detects the receiver.
 - The ECP5 adapter is Gen1 and x1 only, and was tested with one host.
 - A blocked non-posted request blocks the TLPs behind it: there is a single transmit queue.
