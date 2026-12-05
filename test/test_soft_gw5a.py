@@ -106,6 +106,14 @@ class TestGW5APCIeSerDes(unittest.TestCase):
         self.assertIs(dut.serdes.clocking.cd_pcie_link.clk, dut.cd_crg_link.clk)
         self.assertIs(dut.phy.cd_pcie.clk, dut.cd_crg_link.clk)
 
+    def test_serdes_csrs_not_in_phy(self):
+        # The caller's serdes keeps its CSRs: the PHY must not gather them again (two CSR banks
+        # driving the same storages).
+        platform, verilog, dut = self.elaborate()
+        serdes_csrs = set(id(c) for c in dut.serdes.get_csrs())
+        self.assertTrue(serdes_csrs)
+        self.assertFalse(serdes_csrs & set(id(c) for c in dut.phy.get_csrs()))
+
     def test_csr_config(self):
         # Q0 lane 0 enabled at 2.5 Gb/s from QPLL0; the TX driver register left to the TX Electrical Idle writes.
         csr = gw5a_pcie_csr_config()

@@ -91,6 +91,8 @@ class SoftPCIEPHY(LiteXModule, AutoCSR):
             self.serdes = serdes
         else:
             object.__setattr__(self, "serdes", serdes) # The caller's submodule: reference only.
+            # Its CSRs are the caller's too: gathered once, in the caller's CSR bank.
+            self.autocsr_exclude = {"serdes"}
         self.nlanes = nlanes = serdes.nlanes
         # Multi-lane path: x2 and above, and x1 at 8.0 GT/s (2 DWs per cycle).
         wide = (nlanes > 1) or gen3_capable
