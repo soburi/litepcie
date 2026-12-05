@@ -181,6 +181,7 @@ class PCIeMultiLanePhysicalLayer(LiteXModule):
 
         # Controls ("pcie_link").
         self.enable       = Signal(reset=1)
+        self.hold         = Signal() # i: LTSSM held disabled (user reset, independent of enable).
         self.retrain      = Signal()
         self.link_error   = Signal()
         self.link_number  = Signal(8)
@@ -207,7 +208,7 @@ class PCIeMultiLanePhysicalLayer(LiteXModule):
         serdes_ready = Signal()
         self.specials += MultiReg(serdes.ready, serdes_ready, "pcie_link")
         self.comb += [
-            ltssm.enable.eq(self.enable & serdes_ready),
+            ltssm.enable.eq(self.enable & ~self.hold & serdes_ready),
             ltssm.retrain.eq(self.retrain),
             ltssm.link_error.eq(self.link_error),
             ltssm.link_number.eq(self.link_number),

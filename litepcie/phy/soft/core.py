@@ -65,6 +65,7 @@ class SoftPCIEPHY(LiteXModule, AutoCSR):
         self._max_request_size  = CSRStatus(16, description="Negotiated Max Request Size (in bytes).")
         self._max_payload_size  = CSRStatus(16, description="Negotiated Max Payload Size (in bytes).")
 
+        self.reset            = Signal() # i (sys): Hold the link down (LTSSM disabled), ex: until a firmware is ready.
         self.id               = Signal(16, reset_less=True)
         self.bar0_size        = bar0_size
         self.bar0_mask        = get_bar_mask(bar0_size)
@@ -107,6 +108,7 @@ class SoftPCIEPHY(LiteXModule, AutoCSR):
         self.phy_layer = phy = phy_layer_cls(serdes, link_freq, upstream=True, gen2_capable=gen2_capable, **phy_kwargs)
         dll_kwargs = dict(ndw=ndw, nlanes=nlanes, rx_depth=2048*max(ndw//2, 1), tx_depth=1024*ndw,
             descriptors=16*max(ndw//2, 1), framing="both" if gen3_capable else "8b10b") if wide else {}
+        self.specials += MultiReg(self.reset, phy.hold, "pcie_link")
         self.dll       = dll = ClockDomainsRenamer("pcie_link")(DataLinkLayer(link_freq, **dll_kwargs))
         if wide:
             # PAD only when running above x4.
